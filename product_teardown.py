@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import csv
-import html
 import io
 import json
 import re
@@ -16,9 +15,11 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
 from anthropic import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError
 from PIL import Image, ImageOps
 
+from teardown_render import render_html_report
 from teardown_upload import TeardownError, stage_upload
 
 
@@ -39,18 +40,24 @@ SYSTEM = """你是 Nexus 的产品拆解分析助手。以下技能将由 Nexus 
 不要声称访问、操作或探测了目标产品，仅分析提供的截图和已有证据。
 按中文输出，保持产品原名。页面事实应是截图上真实可见的内容；
 合理推断需要依据；证据不足写为尚未确认。架构建议属于合理推断或尚未确认，不可冒充官方实现。
-交付 HTML、绘图和写文件由 Nexus 负责。你的回复须是单个 JSON 对象，不加 Markdown 代码围栏或其他说明。
+最终 HTML 排版、SVG 绘图和写文件由 Nexus 负责。你的回复须是单个 JSON 对象，不加 Markdown 代码围栏或其他说明。
 格式示例（S01 是截图编号，务必引用实际收到的编号）：
 {"reports":[{"title":"报告名","sections":[{"title":"小节名","items":[
-  {"title":"具体发现","text":"观察到的操作、界面反馈或分析","level":"页面事实","screenshots":["S01"]}
+  {"title":"具体发现","text":"观察到的操作、界面反馈或分析","level":"页面事实","screenshots":["S01"],
+   "table":{"headers":["列1","列2"],"rows":[["值1","值2"]]},
+   "mermaid":"flowchart TB\\n  A[节点A] --> B[节点B]"}
 ]}]}]}
-页面事实和合理推断必须引用至少一个截图编号。尚未确认可以使用空数组。
-条目只写纯文字，使用换行组织长内容。根据证据密度控制篇幅，优先覆盖主流程和已观察到的异常分支。
-合并语义重复的条目。普通条目用一至三句话，参考 Prompt 只写关键行为规则和已观察到的边界。
-每阶段形成一份报告。参考 System Prompt 阶段按有证据的 Agent 分开输出，每份报告以 Agent 名称开头；
-保留独立的「参考 System Prompt」小节，写清可复用的功能行为与约束。Agent 归属无法判断时，输出一份说明未知事项的报告。
-用户旅程阶段按用户操作顺序组织小节。架构阶段按从交互到基础设施的顺序组织小节，并标注未知范围。
-当本轮只有前序报告与截图编号时，沿用前序发现中的确切引用；证据仍然不足的内容标为尚未确认。
+其中 table 和 mermaid 为可选字段，按需提供，Nexus 会将其渲染为结构化 HTML 表格和内联 SVG 图表：
+- 证据表、工具总表、全局上下文字段表、数据流表、规则追溯表、最小测试集、As-Is/To-Be 表、数据实体表：优先使用 table 字段输出清晰多列表格。
+- 流程图、Agent 交接图、状态机图（stateDiagram-v2）、数据实体 ER 图（erDiagram）、端到端时序图（sequenceDiagram）、9 层产品全景架构主图（flowchart TB + subgraph + --> 实线 / -.-> 虚线 / ==> 点线）：使用 mermaid 字段输出标准 Mermaid 代码。
+- 使用 table 或 mermaid 字段时，text 留空字符串 "" 或只写一句简短摘要，切勿在 text 中重复输出表格行或图内容，避免超出输出长度限制。
+- 用户旅程阶段（Round 1）：在「用户旅程证据表」小节按 8 列结构输出，在「三泳道用户旅程图」小节按「用户：... / 产品界面：... / 系统结果：...」三泳道结构输出正常主流程、修改纠偏、失败中断与菱形判断节点，并保留情绪、痛点与同类产品机会点。
+- 页面事实和合理推断必须引用至少一个截图编号。尚未确认可以使用空数组。
+- text 字段只写纯文字，不使用 HTML 标签。根据证据密度控制篇幅，优先覆盖主流程和已观察到的异常分支。
+- 合并语义重复的条目。普通条目用一至三句话，参考 Prompt 保留独立的「参考 System Prompt」小节并写清 15 节关键行为规则和已观察到的边界。
+- 每阶段形成一份报告。参考 System Prompt 阶段按有证据的 Agent 分开输出，每份报告以 Agent 名称开头；Agent 归属无法判断时，输出一份说明未知事项的报告。
+- 用户旅程阶段按用户操作顺序组织小节。架构阶段按从交互到基础设施（L1-L9）的顺序组织小节，并标注未知范围。
+- 当本轮只有前序报告与截图编号时，沿用前序发现中的确切引用；证据仍然不足的内容标为尚未确认。
 """
 
 
@@ -83,19 +90,122 @@ def _items(value: object, maximum: int) -> list[dict]:
     return value
 
 
+def _optional_table(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    raw_headers = value.get("headers")
+    raw_rows = value.get("rows")
+    if not isinstance(raw_headers, list) or not isinstance(raw_rows, list):
+        return None
+    headers = [str(cell).strip()[:120] for cell in raw_headers[:12] if str(cell).strip()]
+    if not headers:
+        return None
+    rows = []
+    for raw_row in raw_rows[:40]:
+        if not isinstance(raw_row, list):
+            continue
+        cells = [str(cell).strip()[:1200] for cell in raw_row[:len(headers)]]
+        while len(cells) < len(headers):
+            cells.append("")
+        rows.append(cells)
+    return {"headers": headers, "rows": rows} if rows else None
+
+
+def _optional_mermaid(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    code = value.strip()
+    if not code or len(code) > 12000:
+        return None
+    return code
+
+
+def _repair_json_brackets(text: str) -> str:
+    """Close unclosed JSON strings/arrays/objects and fix minor bracket mismatches."""
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+        elif ch == "{":
+            stack.append("}")
+            out.append(ch)
+        elif ch == "[":
+            stack.append("]")
+            out.append(ch)
+        elif ch in ("}", "]"):
+            if stack and stack[-1] == ch:
+                stack.pop()
+                out.append(ch)
+            elif ch in stack:
+                while stack and stack[-1] != ch:
+                    out.append(stack.pop())
+                if stack:
+                    stack.pop()
+                out.append(ch)
+            # Ignore stray unmatched closing brackets
+        else:
+            out.append(ch)
+    if in_string:
+        out.append('"')
+    while stack:
+        out.append(stack.pop())
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def _load_json_object(text: str) -> object:
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), flags=re.I | re.S)
+    candidate = (fenced.group(1) if fenced else text).strip()
+    for strict in (True, False):
+        try:
+            return json.loads(candidate, strict=strict)
+        except (ValueError, RecursionError):
+            pass
+    start = candidate.find("{")
+    if start != -1:
+        sliced = candidate[start:]
+        for attempt in (re.sub(r",(\s*[}\]])", r"\1", sliced), _repair_json_brackets(sliced)):
+            try:
+                obj, _ = json.JSONDecoder(strict=False).raw_decode(attempt)
+                return obj
+            except (ValueError, RecursionError):
+                pass
+    raise ValueError("invalid json")
+
+
 def _parse_reports(text: str, phase: str, screenshots: set[str]) -> list[dict]:
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.I | re.S)
     try:
-        data = json.loads(fenced.group(1) if fenced else text)
+        data = _load_json_object(text)
     except (ValueError, RecursionError) as exc:
         raise TeardownError("模型未返回可解析的报告，请重试这一阶段。") from exc
-    reports = _items(data.get("reports") if isinstance(data, dict) else None, 8 if phase == "prompts" else 1)
+    raw_reports = _items(data.get("reports") if isinstance(data, dict) else None, 12)
+    if phase != "prompts" and len(raw_reports) > 1:
+        merged_sections = []
+        for rep in raw_reports:
+            if isinstance(rep.get("sections"), list):
+                merged_sections.extend(rep["sections"])
+        raw_reports = [{"title": raw_reports[0].get("title") or PHASES.get(phase, ("报告",))[0], "sections": merged_sections}]
     result = []
-    for report in reports:
+    for report in raw_reports[:8 if phase == "prompts" else 1]:
         sections = []
-        for section in _items(report.get("sections"), 20):
+        for section in _items(report.get("sections"), 40):
+            raw_items = section.get("items")
+            if isinstance(raw_items, list) and not raw_items:
+                continue
             findings = []
-            for item in _items(section.get("items"), 20):
+            for item in _items(raw_items, 40):
                 level = item.get("level")
                 if phase == "architecture" and isinstance(level, str):
                     level = ARCHITECTURE_LEVELS.get(level, level)
@@ -107,14 +217,28 @@ def _parse_reports(text: str, phase: str, screenshots: set[str]) -> list[dict]:
                 valid = [key for key in citations if isinstance(key, str) and key in screenshots]
                 if not valid or len(valid) != len(citations):
                     level = "尚未确认"
-                findings.append({
-                    "title": _text(item.get("title"), 160),
-                    "text": _text(item.get("text"), 4500),
+                table = _optional_table(item.get("table"))
+                mermaid = _optional_mermaid(item.get("mermaid"))
+                raw_text = item.get("text")
+                if (table or mermaid) and (not isinstance(raw_text, str) or not raw_text.strip()):
+                    body_text = ""
+                else:
+                    body_text = _text(raw_text, 12000)
+                entry = {
+                    "title": _text(item.get("title"), 240),
+                    "text": body_text,
                     "level": level,
                     "screenshots": list(dict.fromkeys(valid)),
-                })
-            sections.append({"title": _text(section.get("title"), 160), "items": findings})
-        result.append({"title": _text(report.get("title"), 160), "sections": sections})
+                }
+                if table:
+                    entry["table"] = table
+                if mermaid:
+                    entry["mermaid"] = mermaid
+                findings.append(entry)
+            sections.append({"title": _text(section.get("title"), 240), "items": findings})
+        if not sections:
+            raise TeardownError("模型返回的报告结构不完整，请重试这一阶段。")
+        result.append({"title": _text(report.get("title"), 240), "sections": sections})
     if phase == "journey" and not any(
         item["level"] == "页面事实" for section in result[0]["sections"] for item in section["items"]
     ):
@@ -122,11 +246,47 @@ def _parse_reports(text: str, phase: str, screenshots: set[str]) -> list[dict]:
     return result
 
 
+def _create_message(client, *, model: str, max_tokens: int, system: str, messages: list[dict]):
+    """Send a model request with thinking disabled, effort=high, and streaming when supported."""
+    base = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": messages,
+    }
+    optional_sets = (
+        {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}},
+        {"output_config": {"effort": "high"}},
+        {"thinking": {"type": "disabled"}},
+        {},
+    )
+    use_stream = callable(getattr(client.messages, "stream", None))
+    last_exc = None
+    for idx, extra in enumerate(optional_sets):
+        kwargs = {**base, **extra}
+        for net_attempt in range(2):
+            try:
+                if use_stream:
+                    with client.messages.stream(**kwargs) as stream:
+                        return stream.get_final_message()
+                return client.messages.create(**kwargs)
+            except BadRequestError as exc:
+                last_exc = exc
+                detail = str(exc).lower()
+                if idx == len(optional_sets) - 1 or any(k in detail for k in ("image", "vision", "multimodal", "media_type")):
+                    raise
+                break
+            except (httpx.RemoteProtocolError, APIConnectionError):
+                if net_attempt:
+                    raise
+    raise last_exc
+
+
 def _request_reports(client, model: str, system: str, content: list[dict], phase: str, evidence: set[str],
-                     *, max_tokens: int = 16000) -> list[dict]:
+                     *, max_tokens: int = 32000) -> list[dict]:
     messages = [{"role": "user", "content": content}]
     for attempt in range(2):
-        response = client.messages.create(model=model, max_tokens=max_tokens, system=system, messages=messages)
+        response = _create_message(client, model=model, max_tokens=max_tokens, system=system, messages=messages)
         if response.stop_reason == "max_tokens":
             raise TeardownError("报告超出了模型的输出限制，请更换模型后重试。")
         reply = "\n".join(block.text for block in response.content if block.type == "text").strip()
@@ -157,98 +317,16 @@ def _report_paths(phase: str, reports: list[dict]) -> list[str]:
     return [PHASES[phase][2]]
 
 
-def _report_sections(report: dict, citation_markup, report_number: int, level: str) -> str:
-    escape = html.escape
-    sections = []
-    for index, section in enumerate(report["sections"], 1):
-        items = []
-        for item in section["items"]:
-            citations = " ".join(citation_markup(key) for key in item["screenshots"])
-            evidence = f'<div class="teardown-citations">{citations}</div>' if citations else ""
-            label = escape(item["level"])
-            items.append(
-                f'<div class="teardown-finding"><div class="teardown-finding-title">'
-                f'<strong>{escape(item["title"])}</strong><span class="teardown-level" data-level="{label}">{label}</span>'
-                f'</div><p class="finding">{escape(item["text"])}</p>{evidence}</div>'
-            )
-        sections.append(
-            f'<section id="report-{report_number}-section-{index}" class="teardown-report-section">'
-            f'<{level}>{escape(section["title"])}</{level}>{"".join(items)}</section>'
-        )
-    return "".join(sections)
-
-
 def _html_report(run: dict, reports: list[dict], phase: str, navigation: list[tuple[str, str]], *,
                  preview: bool = False) -> str:
-    escape = html.escape
-    screens = {screen["id"]: screen for screen in run["screenshots"]}
-
-    def screenshot_link(key):
-        if preview:
-            ref = escape(key)
-            return (f'<a class="teardown-cite" data-evidence="{ref}" aria-label="查看截图 {ref}" '
-                    f'href="/api/teardown/runs/{run["id"]}/screenshots/{ref}">{ref}</a>')
-        return f'<a class="teardown-cite" href="screenshots/{screens[key]["file"]}">{key}</a>'
-
-    section_links = []
-    content = []
-    several = len(reports) > 1
-    for number, report in enumerate(reports, 1):
-        report_name = f'{escape(report["title"])} · ' if several else ""
-        for index, section in enumerate(report["sections"], 1):
-            section_links.append(
-                f'<li><a href="#report-{number}-section-{index}">{report_name}{escape(section["title"])}</a></li>'
-            )
-        heading = f'<h2>{escape(report["title"])}</h2>' if several else ""
-        content.append(f'<article>{heading}{_report_sections(report, screenshot_link, number, "h3" if several else "h2")}</article>')
-
-    outline = ""
-    if len(section_links) > 1:
-        outline = f'<nav class="report-outline" aria-label="报告目录"><h2>报告目录</h2><ol>{"".join(section_links)}</ol></nav>'
-    bundle_links = ""
-    evidence = ""
-    if not preview:
-        links = "".join(f'<li><a href="{link}">{escape(name)}</a></li>' for link, name in navigation)
-        bundle_links = f'<nav aria-label="拆解报告"><ul>{links}<li><a href="图片清单.csv">图片清单 CSV</a></li></ul></nav>'
-        if archive := run.get("upload_archive"):
-            entries = f'<li><a href="source.zip">{escape(archive["name"])}</a></li>'
-        else:
-            entries = "".join(f'<li>{screenshot_link(screen["id"])} · {escape(screen["name"])}</li>'
-                              for screen in screens.values())
-        evidence = f'<section><h2>截图证据</h2><ol>{entries}</ol></section>'
-
-    title = escape(PHASES[phase][0] if several else reports[0]["title"])
-    product = escape(run["title"])
-    return f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · {product}</title>
-<style>
-*{{box-sizing:border-box}}
-body{{margin:0;background:#f8f8f5;color:#242822;font:15px/1.65 system-ui,sans-serif}}
-main{{display:flow-root;margin:0 auto;max-width:56rem;padding:clamp(14px,4vw,28px);overflow-wrap:anywhere}}
-a{{color:#205d41;text-underline-offset:.18em}}
-header,section,nav{{background:#fff;border:1px solid #e2e6de;border-radius:10px;padding:clamp(12px,3vw,20px);margin:0 0 14px}}
-header{{border-top:3px solid #347958}}
-header p{{margin:0 0 5px;color:#606c63;font-size:13px}}
-h1,h2,h3,p{{margin:0}}
-h1{{font-size:clamp(20px,5vw,28px);line-height:1.35}}
-h2{{font-size:18px}}h3{{font-size:16px}}
-article>h2,.teardown-report-section>h2,.teardown-report-section>h3{{margin-bottom:10px}}
-article+article{{margin-top:22px}}
-nav ol,nav ul,section ol{{margin:7px 0 0;padding-left:1.5em}}
-.report-outline ol{{list-style:none;padding:0 .5em 0 0}}
-.teardown-finding+.teardown-finding{{border-top:1px solid #e2e6de;margin-top:12px;padding-top:12px}}
-.teardown-finding-title{{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px}}
-.finding{{margin-top:5px;white-space:pre-wrap}}
-.teardown-level,.teardown-cite{{display:inline-block;padding:1px 7px;background:#eff6f0;color:#205d41;border-radius:5px;font-size:12px}}
-.teardown-level[data-level="合理推断"]{{color:#395b68;background:#eef3f5}}
-.teardown-level[data-level="尚未确认"]{{color:#7f5024;background:#fbf0e1}}
-.teardown-citations{{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}}
-.teardown-cite{{font-weight:650}}
-.teardown-cite:hover{{background:#dceee2}}
-</style></head><body>
-<main><header><p>{product}</p><h1>{title}</h1></header>
-{bundle_links}{outline}{"".join(content)}{evidence}</main></body></html>"""
+    return render_html_report(
+        run,
+        reports,
+        phase,
+        navigation,
+        phase_label=PHASES[phase][0],
+        preview=preview,
+    )
 
 
 class TeardownService:
@@ -414,7 +492,7 @@ class TeardownService:
         except Exception as exc:
             if isinstance(exc, TeardownError):
                 message = str(exc)
-            elif isinstance(exc, (APITimeoutError, APIConnectionError)):
+            elif isinstance(exc, (APITimeoutError, APIConnectionError, httpx.HTTPError)):
                 message = "连接模型失败或请求超时，请检查模型连接后重试。"
             elif isinstance(exc, BadRequestError):
                 message = "当前模型拒绝了截图分析请求，请选择支持图片输入的模型后重试。"
@@ -533,9 +611,15 @@ def project_draft(run: dict) -> str:
                 continue
             seen.add(item["title"])
             text = " ".join(item["text"].split())
+            if not text:
+                if item.get("table"):
+                    text = f'结构化表格（{len(item["table"].get("rows", []))} 行）'
+                elif item.get("mermaid"):
+                    text = "可视化流程图/架构图"
             excerpt = text if len(text) <= 360 else text[:359] + "…"
             evidence = f' · {", ".join(item["screenshots"][:5])}' if item["screenshots"] else ""
-            result.append(f'- {item["title"]}（{item["level"]}{evidence}）— {excerpt}')
+            suffix = f"— {excerpt}" if excerpt else ""
+            result.append(f'- {item["title"]}（{item["level"]}{evidence}）{suffix}')
             if len(result) == limit:
                 break
         return result

@@ -488,6 +488,33 @@ def _phase_context(session: dict, phase: str) -> str:
     return f"工作阶段：{PHASE_LABELS.get(phase, phase)}\n项目需求：{session.get('brief', '')}\n{selection_state} Agent 组件：{selected}\n生成范围：{scope}\n阶段指引：{detail}{generated}"
 
 
+def _call_messages(client: Anthropic, request_args: dict):
+    """Send a model request with thinking disabled, effort=high, and streaming when supported."""
+    base = {k: v for k, v in request_args.items() if k not in ("thinking", "output_config")}
+    thinking = request_args.get("thinking", {"type": "disabled"})
+    output_config = request_args.get("output_config", {"effort": "high"})
+    optional_sets = (
+        {"thinking": thinking, "output_config": output_config},
+        {"output_config": output_config},
+        {"thinking": thinking},
+        {},
+    )
+    use_stream = callable(getattr(client.messages, "stream", None))
+    last_exc = None
+    for idx, extra in enumerate(optional_sets):
+        kwargs = {**base, **extra}
+        try:
+            if use_stream:
+                with client.messages.stream(**kwargs) as stream:
+                    return stream.get_final_message()
+            return client.messages.create(**kwargs)
+        except BadRequestError as exc:
+            last_exc = exc
+            if idx == len(optional_sets) - 1:
+                raise
+    raise last_exc
+
+
 def _complete_text_response(client: Anthropic, request_args: dict, response) -> str:
     """Continue a plain-text answer until the model finishes its turn."""
     chunks = []
@@ -504,7 +531,7 @@ def _complete_text_response(client: Anthropic, request_args: dict, response) -> 
             {"role": "assistant", "content": chunk},
             {"role": "user", "content": "上一段因长度限制中断。请从断点继续，只输出尚未输出的内容，不重复前文，直到本轮回答完整结束。"},
         ])
-        response = client.messages.create(**{**request_args, "messages": messages})
+        response = _call_messages(client, {**request_args, "messages": messages})
     raise ValueError("模型输出未能完成，请重试。")
 
 
@@ -593,15 +620,15 @@ def _run_job(operation_id: str, session_id: str, phase: str, prompt: str,
                 "tool_choice": {"type": "tool", "name": "save_files"},
             })
         _apply_tool_compatibility(snapshot, request_args)
-        response = client.messages.create(**request_args)
+        response = _call_messages(client, request_args)
         structured = task_mode == "discovery" or (save_result and phase in ("frontend", "backend"))
         if task_mode == "discovery" and response.stop_reason != "max_tokens" and not _valid_discovery_response(response):
-            response = client.messages.create(**request_args)
+            response = _call_messages(client, request_args)
         elif save_result and phase in ("frontend", "backend") and response.stop_reason != "max_tokens":
             try:
                 _validate_generated_files(session_id, response)
             except ValueError:
-                response = client.messages.create(**request_args)
+                response = _call_messages(client, request_args)
         if response.stop_reason == "max_tokens" and (task_mode == "discovery" or phase in ("frontend", "backend")):
             raise ValueError("模型输出达到长度上限，结构化结果尚未完整。请缩小本轮范围后重试。")
         if structured and response.stop_reason not in ("tool_use", "end_turn"):
@@ -672,7 +699,7 @@ def _continue_job(operation_id: str, session_id: str, phase: str, partial: str, 
                 {"role": "user", "content": "上一条回答意外中断。请从最后一个字继续，只输出剩余内容，不重复前文，直到完整结束。"},
             ],
         }
-        response = client.messages.create(**request_args)
+        response = _call_messages(client, request_args)
         addition = _complete_text_response(client, request_args, response)
         if not addition.strip():
             raise ValueError("模型没有返回续写内容，请重试。")

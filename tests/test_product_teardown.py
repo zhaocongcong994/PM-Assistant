@@ -385,3 +385,189 @@ def test_failed_project_import_leaves_no_session_or_files(workflow, example_requ
         web_app._create_teardown_project(run_id, str(uuid.uuid4()))
     assert web_app._read_state()["sessions"] == []
     assert list(web_app.OUTPUT_DIR.iterdir()) == []
+
+
+def test_rich_html_renders_tables_swimlanes_mermaid_svg_and_escapes_xss(workflow, example_request):
+    service, model = workflow
+    model.responses["用户旅程图"] = {
+        "reports": [{
+            "title": "测试产品用户旅程图",
+            "sections": [
+                {
+                    "title": "用户旅程证据表",
+                    "items": [{
+                        "title": "阶段 A｜首页",
+                        "text": "用户目标：开始任务。用户动作：点击按钮。页面反馈：进入配置。用户决定：选主题。状态变化：打开会话。问题/阻力：无。证据：S01。",
+                        "level": "页面事实",
+                        "screenshots": ["S01"],
+                    }],
+                },
+                {
+                    "title": "三泳道用户旅程图节点",
+                    "items": [{
+                        "title": "正常主流程",
+                        "text": "用户：进入首页 → 点击开始\n产品界面：展示入口 → 展示表单\n系统结果：创建会话",
+                        "level": "页面事实",
+                        "screenshots": ["S01", "S02"],
+                    }],
+                },
+            ],
+        }]
+    }
+    model.responses["产品全景架构图"] = {
+        "reports": [{
+            "title": "测试产品全景架构图",
+            "sections": [
+                {
+                    "title": "分层架构",
+                    "items": [{
+                        "title": "L1 用户与渠道层",
+                        "text": "【已确认】Web 端入口【合理推断】会话隔离",
+                        "level": "合理推断",
+                        "screenshots": ["S01"],
+                    }],
+                },
+                {
+                    "title": "产品全景架构主图",
+                    "items": [{
+                        "title": "全景架构",
+                        "text": "架构说明",
+                        "level": "合理推断",
+                        "screenshots": ["S01"],
+                        "mermaid": (
+                            "flowchart TB\n"
+                            "  subgraph L1[用户层]\n"
+                            "    U[用户 <script>alert(1)</script>]\n"
+                            "  end\n"
+                            "  subgraph L2[工作台]\n"
+                            "    W[Web 工作台]\n"
+                            "  end\n"
+                            "  U --> W\n"
+                            "  W -.-> U"
+                        ),
+                    }],
+                },
+                {
+                    "title": "端到端时序图",
+                    "items": [{
+                        "title": "时序",
+                        "text": "sequenceDiagram\n  autonumber\n  participant U as 用户\n  participant W as 工作台\n  U->>W: 提交需求\n  W-->>U: 返回结果",
+                        "level": "合理推断",
+                        "screenshots": ["S01"],
+                    }],
+                },
+                {
+                    "title": "数据实体表与 ER 图",
+                    "items": [
+                        {
+                            "title": "实体表",
+                            "text": "",
+                            "level": "合理推断",
+                            "screenshots": ["S01"],
+                            "table": {"headers": ["实体", "说明"], "rows": [["User<script>", "用户对象"]]},
+                        },
+                        {
+                            "title": "ER 图",
+                            "text": "erDiagram\n  USER ||--o{ PROJECT : owns",
+                            "level": "合理推断",
+                            "screenshots": ["S01"],
+                        },
+                    ],
+                },
+            ],
+        }]
+    }
+    model.responses["拆解汇总"] = {
+        "reports": [{
+            "title": "测试产品拆解汇总",
+            "sections": [{
+                "title": "交付物索引",
+                "items": [{
+                    "title": "用户旅程图.html",
+                    "text": "完整用户旅程与痛点",
+                    "level": "合理推断",
+                    "screenshots": ["S01"],
+                }],
+            }],
+        }]
+    }
+
+    run_id = service.create(example_request)["id"]
+    service._work(run_id, SELECTION)
+    journey_html = service.report_html(run_id, "journey")
+    assert '<table class="teardown-table">' in journey_html
+    assert 'class="swimlane-board"' in journey_html
+    assert 'class="kpi-strip"' in journey_html
+
+    service.advance(run_id, "confirm")
+    service._work(run_id, SELECTION)
+    arch_html = service.report_html(run_id, "architecture")
+    assert arch_html.count('<svg class="teardown-svg"') == 3
+    assert 'class="arch-stack"' in arch_html
+    assert '<table class="teardown-table">' in arch_html
+    assert "&lt;script&gt;" in arch_html and "<script>" not in arch_html
+
+    summary_preview = service.report_html(run_id, "summary")
+    assert 'data-phase="journey"' in summary_preview
+    with zipfile.ZipFile(io.BytesIO(service.archive(run_id))) as bundle:
+        summary_offline = bundle.read("index.html").decode()
+        assert 'href="journey.html"' in summary_offline
+        assert "<script>" not in summary_offline
+
+
+def test_teardown_requests_disable_thinking_use_high_effort_and_stream(tmp_path, example_request, monkeypatch):
+    seen = []
+
+    class _StreamCtx:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get_final_message(self):
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text=json.dumps(self._payload))],
+            )
+
+    class _StreamClient:
+        def __init__(self):
+            self.messages = self
+
+        def with_options(self, **kwargs):
+            return self
+
+        def stream(self, **kwargs):
+            seen.append(kwargs)
+            return _StreamCtx(_reply("用户旅程图"))
+
+    service = TeardownService(tmp_path, SKILL, lambda selection: {**selection}, lambda _: _StreamClient())
+    monkeypatch.setattr(service, "_start", lambda *args: None)
+    run_id = service.create(example_request)["id"]
+    service._work(run_id, SELECTION)
+    assert len(seen) == 1
+    assert seen[0]["thinking"] == {"type": "disabled"}
+    assert seen[0]["output_config"] == {"effort": "high"}
+    assert seen[0]["max_tokens"] == 32000
+
+
+def test_json_parser_recovers_unescaped_newlines_and_trailing_garbage():
+    from product_teardown import _parse_reports
+
+    raw = (
+        '说明文字\n{"reports":[{"title":"Agent 契约","sections":[{"title":"流程图","items":[{'
+        '"title":"交接","text":"第一行\n第二行","level":"页面事实","screenshots":["S01"],'
+        '"mermaid":"flowchart TB\n  A --> B",}]}]}]}]}'
+    )
+    parsed = _parse_reports(raw, "contracts", {"S01"})
+    assert parsed[0]["title"] == "Agent 契约"
+    assert "第一行\n第二行" in parsed[0]["sections"][0]["items"][0]["text"]
+    assert "flowchart TB" in parsed[0]["sections"][0]["items"][0]["mermaid"]
+
+    unclosed = '{"reports":[{"title":"Agent 契约","sections":[{"title":"小节","items":[{"title":"条目","text":"内容","level":"页面事实","screenshots":["S01"]}]}]'
+    parsed_unclosed = _parse_reports(unclosed, "contracts", {"S01"})
+    assert parsed_unclosed[0]["title"] == "Agent 契约"

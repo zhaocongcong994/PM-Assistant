@@ -350,6 +350,11 @@
     disposeReport = mountReadOnlyReport(
       panel, `${url}/${current.id}/reports/${activePhase}`, `${phases[activePhase]} HTML 报告`,
       link => {
+        if (link.dataset.phase && current.results[link.dataset.phase]?.length) {
+          activePhase = link.dataset.phase;
+          setRun(current);
+          return true;
+        }
         if (!link.dataset.evidence) return false;
         showEvidence(current, link.dataset.evidence);
         return true;
