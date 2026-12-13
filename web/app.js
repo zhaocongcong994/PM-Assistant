@@ -54,6 +54,7 @@ let feishuImportGeneration = 0;
 const importedFeishuUrls = new Set();
 let feishuAuthFlowId = null;
 let teardownVisible = window.location.hash === '#teardown';
+let modelCompareVisible = window.location.hash === '#model-compare';
 
 function escapeHtml(value='') { return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function request(path, options={}) {
@@ -336,11 +337,13 @@ async function saveTeardownDraft(projectId, form) {
 }
 function renderWorkspace() {
   const has=Boolean(session);
-  $('welcome').classList.toggle('hidden',teardownVisible || has);
-  $('workspace').classList.toggle('hidden',teardownVisible || !has);
+  const specialView = teardownVisible || modelCompareVisible;
+  $('welcome').classList.toggle('hidden',specialView || has);
+  $('workspace').classList.toggle('hidden',specialView || !has);
   $('teardown').classList.toggle('hidden',!teardownVisible);
-  $('projectTopActions').classList.toggle('hidden',teardownVisible);
-  if(teardownVisible)return;
+  $('modelCompareView')?.classList.toggle('hidden',!modelCompareVisible);
+  $('projectTopActions').classList.toggle('hidden',specialView);
+  if(specialView)return;
   if(!has){$('projectTitle').textContent='新建项目';renderModelSelector();return;}
   if(rightPanelPreferredWidth!==null)applyRightPanelWidth(rightPanelPreferredWidth);
   else updateSplitterAria();
@@ -594,14 +597,16 @@ async function startProjectFromWelcome() {
 }
 function syncWorkbenchView() {
   teardownVisible=window.location.hash==='#teardown';
+  modelCompareVisible=window.location.hash==='#model-compare';
   $('projectTab').removeAttribute('aria-current');
   $('teardownTab').removeAttribute('aria-current');
-  $(teardownVisible?'teardownTab':'projectTab').setAttribute('aria-current','page');
+  $('modelCompareTab')?.removeAttribute('aria-current');
+  $(teardownVisible?'teardownTab':modelCompareVisible?'modelCompareTab':'projectTab')?.setAttribute('aria-current','page');
   renderWorkspace();
   document.dispatchEvent(new Event('nexus:workbench'));
 }
 function showProjectWorkspace() {
-  if(teardownVisible)history.replaceState(null,'','#project');
+  if(teardownVisible||modelCompareVisible)history.replaceState(null,'','#project');
   syncWorkbenchView();
 }
 function openImportedProject(project) {

@@ -24,6 +24,9 @@ from anthropic import Anthropic, AuthenticationError, PermissionDeniedError, Not
 from dotenv import load_dotenv
 from product_teardown import RUN_ID_PATTERN, TeardownService, project_draft, project_title
 from teardown_upload import MAX_LEGACY_REQUEST_BYTES, TeardownError, parse_upload
+from model_compare_catalog import ModelCatalogService
+from model_compare_recommend import RecommendationService
+from model_compare_eval import EvaluationError, ModelEvaluationService
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -373,6 +376,19 @@ def _client(snapshot: dict | None = None) -> Anthropic:
 
 teardowns = TeardownService(
     STATE_DIR / "teardowns", ROOT / "skills" / "product-teardown", _resolve_model, _client,
+)
+mc_catalog = ModelCatalogService(
+    STATE_DIR / "model_compare", ROOT / "data" / "model_compare_catalog_snapshot.json",
+)
+mc_recommendations = RecommendationService(
+    STATE_DIR / "model_compare", mc_catalog, _read_models,
+)
+mc_evaluations = ModelEvaluationService(
+    STATE_DIR / "model_compare",
+    ROOT / "data" / "model_compare_presets.json",
+    _resolve_model,
+    _client,
+    _read_models,
 )
 
 
@@ -854,6 +870,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._get_teardown(parsed.path)
             except TeardownError as exc:
                 return self._json(exc.status, {"error": str(exc)})
+        if parsed.path.startswith("/api/model-compare/"):
+            return self._get_model_compare(parsed)
         match = re.fullmatch(r"/api/sessions/([a-f0-9-]+)/teardown/(.+)", unquote(parsed.path))
         if match:
             return self._get_project_teardown_file(*match.groups())
@@ -917,6 +935,57 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(data)
         self._json(404, {"error": "接口不存在。"})
 
+    def _get_model_compare(self, parsed):
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        if path == "/api/model-compare/catalog":
+            force_refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            try:
+                return self._json(200, {"data": mc_catalog.status(force_refresh=force_refresh)})
+            except RuntimeError as exc:
+                return self._json(503, {"error": str(exc)})
+        if path == "/api/model-compare/recommendations":
+            limit = int(qs.get("limit", ["20"])[0] or 20)
+            offset = int(qs.get("offset", ["0"])[0] or 0)
+            return self._json(200, {"data": mc_recommendations.list_history(limit=max(1, min(limit, 50)), offset=max(0, offset))})
+        match = re.fullmatch(r"/api/model-compare/recommendations/([A-Za-z0-9_-]+)", path)
+        if match:
+            snapshot = mc_recommendations.get_snapshot(match.group(1))
+            if not snapshot:
+                return self._json(404, {"error": "推荐记录不存在。"})
+            return self._json(200, {"data": snapshot})
+        if path == "/api/model-compare/evaluations/prompts":
+            return self._json(200, {
+                "data": {
+                    "prompts": mc_evaluations.load_presets(),
+                    "models": mc_evaluations.configured_models(),
+                }
+            })
+        if path == "/api/model-compare/evaluations/history":
+            prompt_id = qs.get("promptId", [""])[0]
+            limit = int(qs.get("limit", ["20"])[0] or 20)
+            return self._json(200, {"data": mc_evaluations.list_history(prompt_id=prompt_id, limit=limit)})
+        return self._json(404, {"error": "接口不存在。"})
+
+    def _post_model_compare(self, body: dict):
+        path = urlparse(self.path).path
+        if path == "/api/model-compare/recommendations":
+            try:
+                result = mc_recommendations.create(body)
+                return self._json(201, {"data": result})
+            except ValueError as exc:
+                return self._json(422, {"error": str(exc)})
+            except RuntimeError as exc:
+                return self._json(503, {"error": str(exc)})
+        if path == "/api/model-compare/evaluations":
+            run = mc_evaluations.create(body)
+            return self._json(201, {"data": run})
+        match = re.fullmatch(r"/api/model-compare/evaluations/([A-Za-z0-9_-]+)/judgment", path)
+        if match:
+            updated = mc_evaluations.submit_judgment(match.group(1), body.get("choice"))
+            return self._json(201, {"data": updated})
+        return self._json(404, {"error": "接口不存在。"})
+
     def do_POST(self):
         try:
             origin = self.headers.get("Origin")
@@ -944,6 +1013,8 @@ class Handler(BaseHTTPRequestHandler):
                 status, project = _create_teardown_project(teardown_import.group(1), self._body().get("request_id"))
                 return self._json(status, {"session": project})
             body = self._body()
+            if self.path.startswith("/api/model-compare/"):
+                return self._post_model_compare(body)
             if self.path == "/api/models":
                 with _lock:
                     data = _read_models()
@@ -1407,6 +1478,8 @@ class Handler(BaseHTTPRequestHandler):
                     session["phase"], session["updated_at"] = next_phase, _now()
                     _save_state(state)
                     return self._json(200, {"session": session})
+        except EvaluationError as exc:
+            return self._json(exc.status, {"error": str(exc), "code": exc.code})
         except TeardownError as exc:
             return self._json(exc.status, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:

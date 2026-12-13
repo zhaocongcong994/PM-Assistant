@@ -8,6 +8,7 @@
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/app.css">
   <link rel="stylesheet" href="/assets/teardown.css">
+  <link rel="stylesheet" href="/assets/model_compare.css">
 </head>
 <body>
   <div class="app-shell">
@@ -29,6 +30,7 @@
         <nav class="workbench-nav" aria-label="工作台">
           <a id="projectTab" href="#project" aria-current="page">项目工作区</a>
           <a id="teardownTab" href="#teardown">产品拆解</a>
+          <a id="modelCompareTab" href="#model-compare">模型评测</a>
         </nav>
         <div id="projectTopActions" class="top-actions"><strong id="projectTitle" class="top-project-title">新建项目</strong><select id="mobileProjectSelect" class="mobile-project-select" aria-label="切换项目"><option value="">项目列表</option></select><select id="modelBadge" class="model-badge" aria-label="选择当前项目使用的模型"></select><button class="avatar" title="本地工作台">N</button></div>
       </header>
@@ -70,6 +72,182 @@
         </form>
         <div id="teardownRun" class="hidden"></div>
       </section>
+
+      <section id="modelCompareView" class="mc-view hidden" aria-labelledby="mcViewTitle">
+        <div class="mc-head">
+          <div>
+            <h1 id="mcViewTitle">模型评测</h1>
+            <p>复用左下角「模型设置」中的已配置模型，在同一文本场景下并排实测；拿不准选哪款时可打开智能推荐助手。</p>
+          </div>
+          <div class="mc-head-actions">
+            <button id="mcOpenRecommendBtn" class="mc-btn-accent" type="button">✦ 智能推荐模型</button>
+            <select id="mcEvalHistory" class="hidden" aria-label="查看历史评测记录"></select>
+          </div>
+        </div>
+
+        <div id="mcEvalNotice" class="mc-notice hidden" role="alert"></div>
+        <div id="mcModelSetupHint" class="mc-notice info hidden" role="status"></div>
+
+        <form id="mcEvalForm" class="mc-card">
+          <div class="mc-inline-hint">
+            <span>不知道该测哪两个模型？可根据预算、上下文和部署方式智能筛选候选，并一键填入下方评测。</span>
+            <button id="mcInlineRecommendBtn" class="mc-link-btn" type="button">打开智能推荐 →</button>
+          </div>
+
+          <div class="mc-eval-row">
+            <label class="mc-field">选择场景
+              <select id="mcPromptSelect" required></select>
+            </label>
+            <label class="mc-field">模型 A
+              <select id="mcModelA" required></select>
+            </label>
+            <label class="mc-field">模型 B
+              <select id="mcModelB" required></select>
+            </label>
+          </div>
+
+          <div id="mcCustomPromptWrap" class="mc-custom-prompt-wrap hidden">
+            <label class="mc-field">场景名称（选填）
+              <input id="mcCustomTitle" maxlength="80" placeholder="例如：PRD 需求总结">
+            </label>
+            <label class="mc-field">自定义提示词
+              <textarea id="mcCustomPrompt" maxlength="4000" placeholder="输入你想让两款模型同时完成的文本任务提示词…"></textarea>
+            </label>
+          </div>
+
+          <details id="mcPromptPreview" class="mc-prompt-preview">
+            <summary>查看完整提示词 <span id="mcPromptPreviewLen"></span></summary>
+            <div id="mcPromptPreviewBody" class="mc-prompt-preview-body"></div>
+          </details>
+
+          <div class="mc-form-footer">
+            <span class="mc-form-hint">每次将并发调用模型 A 与模型 B，结果与人工结论仅保存在本机。</span>
+            <button id="mcEvalSubmit" class="mc-btn-primary" type="submit">发起测评</button>
+          </div>
+        </form>
+
+        <section id="mcJudgmentBar" class="mc-judge-bar hidden" aria-label="人工评测结论">
+          <button data-judgment="a_better" type="button">← A 更好</button>
+          <button data-judgment="both_good" type="button">⇄ 都好</button>
+          <button data-judgment="both_bad" type="button">⊘ 都不好</button>
+          <button data-judgment="b_better" type="button">B 更好 →</button>
+        </section>
+
+        <section id="mcEvalResults" class="mc-eval-grid" aria-live="polite"></section>
+        <div id="mcEvalEmpty" class="mc-empty-eval">选择场景与两款不同模型，点击「发起测评」即可并排查看生成效果。</div>
+      </section>
+
+      <div id="mcDrawerBackdrop" class="mc-drawer-backdrop hidden"></div>
+      <aside id="mcRecommendDrawer" class="mc-drawer hidden" aria-labelledby="mcDrawerTitle">
+        <div class="mc-drawer-top">
+          <div>
+            <h2 id="mcDrawerTitle">✦ 智能推荐模型</h2>
+            <div class="mc-drawer-sub">
+              <span id="mcDrawerScene">当前关联场景：文本生成</span>
+              <span>·</span>
+              <span id="mcCatalogStatus">加载目录中…</span>
+              <button id="mcRefreshCatalogBtn" class="mc-link-btn" type="button">刷新目录</button>
+            </div>
+          </div>
+          <div class="mc-drawer-top-actions">
+            <button id="mcRecHistoryToggle" class="mc-btn-ghost" type="button">选型记录 (0)</button>
+            <button id="mcCloseDrawerBtn" class="icon-button" type="button" aria-label="关闭智能推荐抽屉">×</button>
+          </div>
+        </div>
+
+        <div class="mc-drawer-body">
+          <div id="mcRecNotice" class="mc-notice hidden" role="status"></div>
+          <div id="mcRecHistoryWrap" class="hidden"></div>
+
+          <form id="mcRecForm" class="mc-card mc-rec-form-card">
+            <div class="mc-row2">
+              <label class="mc-field">部署方式
+                <select id="mcRecDeployment">
+                  <option value="either">不限</option>
+                  <option value="api">API</option>
+                  <option value="self_hosted">私有部署</option>
+                </select>
+              </label>
+              <label class="mc-field">模态偏好
+                <select id="mcRecModality">
+                  <option value="either">不限</option>
+                  <option value="单模态">单模态</option>
+                  <option value="多模态">多模态</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="mc-form-footer mc-rec-form-footer">
+              <button id="mcAdvToggle" class="mc-btn-ghost" type="button" aria-expanded="false" aria-controls="mcAdvPanel">⚙ 专业参数（预算 / 上下文 / 权重）</button>
+              <button id="mcRecSubmit" class="mc-btn-primary" type="submit">开始推荐</button>
+            </div>
+
+            <section id="mcAdvPanel" class="mc-adv-panel hidden">
+              <div class="mc-row2">
+                <label class="mc-field">是否必须支持推理
+                  <select id="mcRecReasoning">
+                    <option value="either">不限</option>
+                    <option value="required">必须支持</option>
+                  </select>
+                </label>
+                <label class="mc-field">开源 / 闭源偏好
+                  <select id="mcRecOpenSource">
+                    <option value="either">不限</option>
+                    <option value="open">仅开源</option>
+                    <option value="closed">仅闭源</option>
+                  </select>
+                </label>
+              </div>
+              <label class="mc-field">最小上下文（tokens）
+                <input id="mcRecContext" type="number" min="1" max="10000000" step="1" placeholder="例如 128000">
+              </label>
+
+              <fieldset class="mc-fieldset">
+                <legend>工作负载与预算</legend>
+                <div class="mc-row2">
+                  <label class="mc-field">每次输入 tokens
+                    <input id="mcRecInputTokens" type="number" min="0" max="10000000" step="1" value="1000" required>
+                  </label>
+                  <label class="mc-field">每次输出 tokens
+                    <input id="mcRecOutputTokens" type="number" min="0" max="10000000" step="1" value="500" required>
+                  </label>
+                </div>
+                <div class="mc-row2">
+                  <label class="mc-field">缓存输入占比（%）
+                    <input id="mcRecCacheRatio" type="number" min="0" max="100" step="0.1" value="0" required>
+                  </label>
+                  <label class="mc-field">每日请求数
+                    <input id="mcRecDailyRequests" type="number" min="0" max="1000000000" step="1" value="100" required>
+                  </label>
+                </div>
+                <div class="mc-row2">
+                  <label class="mc-field">每月天数
+                    <input id="mcRecDaysPerMonth" type="number" min="1" max="31" step="1" value="30" required>
+                  </label>
+                  <label class="mc-field">最高月度预算（选填）
+                    <div class="mc-budget-inline">
+                      <select id="mcRecCurrency" aria-label="预算币种">
+                        <option value="USD">USD</option>
+                        <option value="CNY">CNY</option>
+                      </select>
+                      <input id="mcRecBudget" type="number" min="0" step="0.01" placeholder="不限">
+                    </div>
+                  </label>
+                </div>
+              </fieldset>
+
+              <fieldset class="mc-fieldset">
+                <legend>排序偏好权重</legend>
+                <label class="mc-range-row"><span>成本</span><input id="mcCostWeight" type="range" min="0" max="100" value="50"><output id="mcCostWeightVal">50%</output></label>
+                <label class="mc-range-row"><span>上下文</span><input id="mcContextWeight" type="range" min="0" max="100" value="25"><output id="mcContextWeightVal">25%</output></label>
+                <label class="mc-range-row"><span>综合质量</span><input id="mcQualityWeight" type="range" min="0" max="100" value="25"><output id="mcQualityWeightVal">25%</output></label>
+              </fieldset>
+            </section>
+          </form>
+
+          <section id="mcRecResults" class="mc-rec-results" aria-live="polite"></section>
+        </div>
+      </aside>
 
       <dialog id="teardownImageDialog" class="teardown-image-dialog">
         <form method="dialog"><strong id="teardownImageTitle">截图</strong><button class="icon-button" aria-label="关闭截图">×</button></form>
@@ -175,5 +353,6 @@
   </dialog>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/teardown.js" defer></script>
+  <script src="/assets/model_compare.js" defer></script>
 </body>
 </html>
