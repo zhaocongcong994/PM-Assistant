@@ -237,3 +237,7 @@ analysis_progress.md
 .vscode/
 /tools/
 /skills/product-teardown/examples/
+
+# Node runtime dependencies / symlinks
+node_modules
+node_modules/

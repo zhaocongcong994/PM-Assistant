@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/assets/app.css">
   <link rel="stylesheet" href="/assets/teardown.css">
   <link rel="stylesheet" href="/assets/model_compare.css">
+  <link rel="stylesheet" href="/assets/eval.css">
 </head>
 <body>
   <div class="app-shell">
@@ -31,6 +32,7 @@
           <a id="projectTab" href="#project" aria-current="page">项目工作区</a>
           <a id="teardownTab" href="#teardown">产品拆解</a>
           <a id="modelCompareTab" href="#model-compare">模型评测</a>
+          <a id="evalTab" href="#eval">评测工作簿</a>
         </nav>
         <div id="projectTopActions" class="top-actions"><strong id="projectTitle" class="top-project-title">新建项目</strong><select id="mobileProjectSelect" class="mobile-project-select" aria-label="切换项目"><option value="">项目列表</option></select><select id="modelBadge" class="model-badge" aria-label="选择当前项目使用的模型"></select><button class="avatar" title="本地工作台">N</button></div>
       </header>
@@ -265,6 +267,62 @@
         </form>
       </dialog>
 
+      <section id="evalView" class="eval-view hidden" aria-labelledby="evalTitle">
+        <div class="eval-heading">
+          <div>
+            <h1 id="evalTitle">评测工作簿</h1>
+            <p>通过对话梳理评测目标、指标、硬性否决线与覆盖矩阵，生成四表联动 XLSX。</p>
+          </div>
+          <div class="eval-history">
+            <select id="evalHistory" class="hidden" aria-label="新建或切换评测工作簿"></select>
+          </div>
+        </div>
+        <div id="evalNotice" class="error-banner hidden" role="alert"></div>
+
+        <div id="evalStartView" class="eval-start-view">
+          <form id="evalStartForm" class="eval-composer-card">
+            <textarea id="evalPromptInput" rows="4" maxlength="20000" placeholder="一句话描述你想评测什么，或直接粘贴已有《评测目标卡》……&#10;例如：我想评测一个客服工单自动回复 Agent，确保回答准确且不胡编退款承诺。"></textarea>
+            <div class="eval-composer-bar">
+              <div class="eval-starters">
+                <select id="evalProjectSource" class="eval-project-select" aria-label="从已有项目带入">
+                  <option value="">从已有项目带入（选填）</option>
+                </select>
+                <button type="button" class="eval-chip" data-eval-starter="我想评测一个客服工单回复 Agent 的输出质量，还没有定好指标，请帮我一步步梳理。">客服工单 Agent</button>
+                <button type="button" class="eval-chip" data-eval-starter="我想评测一段 PRD 需求拆解 Prompt 的输出符合度，帮我确认核心指标、硬性否决线和 30 条样本覆盖矩阵。">PRD 拆解 Prompt</button>
+              </div>
+              <button id="evalStartBtn" class="send-button" type="submit">开始梳理评测</button>
+            </div>
+          </form>
+          <p class="eval-csv-inline">已有整理好的 10 列规范 CSV？<button id="evalOpenCsvDialog" type="button" class="text-button">直接上传构建四表 XLSX →</button></p>
+        </div>
+
+        <div id="evalRun" class="hidden"></div>
+      </section>
+
+      <dialog id="evalCsvDialog" class="settings-dialog eval-csv-dialog" aria-labelledby="evalCsvDialogTitle">
+        <form method="dialog" class="dialog-top">
+          <div><span class="section-kicker">快捷通道</span><h2 id="evalCsvDialogTitle">上传规范 CSV 直接构建 XLSX</h2></div>
+          <button class="icon-button" value="cancel" aria-label="关闭">×</button>
+        </form>
+        <form id="evalCsvForm" class="eval-csv-form">
+          <label>评测对象名称<input id="evalCsvTitleInput" maxlength="80" placeholder="例如：手工整理评测集 v1.0" required></label>
+          <label>上传 CSV 文件（需含 10 个标准列）<input id="evalCsvFile" type="file" accept=".csv,text/csv"></label>
+          <label>CSV 内容（可直接粘贴或由上方文件读取）
+            <textarea id="evalCsvText" rows="6" placeholder="case_id,评测对象,场景分类,测试输入,难度,样本类型,预期表现,硬性约束,重点观察项,数据来源（AI合成）" required></textarea>
+          </label>
+          <details class="eval-optional-config">
+            <summary>可选：提供自定义 config.json（不填则使用占位指标模板）</summary>
+            <div class="eval-config-upload"><input id="evalConfigFile" type="file" accept=".json,application/json"></div>
+            <textarea id="evalConfigText" rows="4" placeholder='{"title":"...","metrics":[...],"veto":{...}}'></textarea>
+          </details>
+          <div id="evalCsvError" class="settings-error hidden" role="alert"></div>
+          <div class="dialog-actions">
+            <button id="evalCsvCancel" type="button" class="secondary-button">取消</button>
+            <button id="evalCsvSubmit" type="submit" class="send-button">直接构建 XLSX</button>
+          </div>
+        </form>
+      </dialog>
+
       <section id="welcome" class="welcome-view">
         <div class="welcome-content">
           <div class="eyebrow"><span class="sparkle">✳</span> 从想法开始，走向可运行的产品</div>
@@ -354,5 +412,6 @@
   <script src="/assets/app.js" defer></script>
   <script src="/assets/teardown.js" defer></script>
   <script src="/assets/model_compare.js" defer></script>
+  <script src="/assets/eval.js" defer></script>
 </body>
 </html>
