@@ -5,10 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 import re
-import shutil
-import subprocess
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +13,8 @@ from pathlib import Path
 
 import httpx
 from anthropic import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError
+
+from eval_workbook_builder import build_eval_workbook
 
 
 RUN_ID_PATTERN = r"[a-f0-9]{32}"
@@ -90,6 +89,7 @@ INTERVIEW_SYSTEM_PROMPT = """你是 Nexus 的通用评测集工作簿引导助�
 3. 样本总数默认 30 条（sample_count=30），以用户确认数量为准。覆盖矩阵各行 count 之和必须等于 sample_count。
 4. 在核心目标、指标（1–5 个且权重之和=1.0）、独立硬性否决线、以及覆盖矩阵都已明确并展示给用户核对时，才将 spec_draft.ready 设为 true，并在 reply 中提示用户可以点击「确认口径并生成评测工作簿」或继续微调。
 5. 如果用户首轮就已经提供了完整的《评测目标卡》（包含明确目标、指标、硬性约束和样本数），不要无意义反复追问，直接整理成 spec_draft + coverage_matrix 并置 ready=true 请用户确认。
+6. 你运行在 Nexus Web 工作台的问答梳理阶段，最终的样本生成、文件写入与四表 XLSX 构建由工作台后端自动执行。严禁回复“当前对话环境无法写入文件/运行脚本”等拒绝话术；当口径已确认且用户要求生成时，只需简洁回复“评测口径已确认，将按已确认的内容生成，请点击下方「确认生成」按钮开始生成。”并保持 spec_draft.ready=true。
 """
 
 GENERATION_SYSTEM_PROMPT = """你是 Nexus 的通用评测集工作簿构建助手，严格遵循 eval-workbook 规范。
@@ -363,7 +363,7 @@ def _normalize_spec_draft(raw: object, existing: dict | None, fallback_title: st
     raw_matrix = raw.get("coverage_matrix")
     if isinstance(raw_matrix, list) and raw_matrix:
         cleaned_matrix = []
-        for item in raw_matrix[:20]:
+        for item in raw_matrix[:60]:
             if not isinstance(item, dict):
                 continue
             scene = str(item.get("scene") or item.get("场景分类") or "").strip()
@@ -455,7 +455,7 @@ def plan_generation_batches(
     total_count: int,
     batch_size: int = GENERATION_BATCH_SIZE,
 ) -> list[dict]:
-    total = max(MIN_SAMPLE_COUNT, min(MAX_SAMPLE_COUNT, int(total_count)))
+    total = max(1, min(MAX_SAMPLE_COUNT, int(total_count)))
     size = max(1, int(batch_size))
     raw_rows = [r for r in (coverage_matrix or []) if isinstance(r, dict) and str(r.get("scene") or "").strip()]
     if not raw_rows:
@@ -621,38 +621,6 @@ def validate_editable_cases(raw_cases: object, default_target: str) -> list[dict
     return cases
 
 
-def _ensure_node_runtime(scripts_dir: Path) -> str:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        raise EvalWorkbookError("本机未找到 Node.js，请先安装 Node.js 后重试。", 500)
-
-    local_nm = scripts_dir / "node_modules"
-    if (local_nm / "@oai" / "artifact-tool").exists():
-        return node_bin
-
-    candidates: list[Path] = []
-    env_nm = os.getenv("EVAL_WORKBOOK_NODE_MODULES", "").strip()
-    if env_nm:
-        candidates.append(Path(env_nm).expanduser())
-    candidates.extend([
-        Path.home() / ".cache" / "codex-runtimes" / "codex-primary-runtime" / "dependencies" / "node" / "node_modules",
-        Path.home() / "skills" / "eval-workbook" / "scripts" / "node_modules",
-    ])
-    for candidate in candidates:
-        resolved = candidate.resolve() if candidate.exists() else None
-        if resolved and (resolved / "@oai" / "artifact-tool").exists():
-            if local_nm.is_symlink():
-                local_nm.unlink()
-            if not local_nm.exists():
-                local_nm.symlink_to(resolved)
-            return node_bin
-
-    raise EvalWorkbookError(
-        "未找到 @oai/artifact-tool 运行时依赖。请在 skills/eval-workbook/scripts/ 下建立指向运行时 node_modules 的软链接，或设置环境变量 EVAL_WORKBOOK_NODE_MODULES。",
-        500,
-    )
-
-
 def _merge_consecutive_messages(messages: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for msg in messages:
@@ -697,6 +665,22 @@ def _derive_title(prompt: str) -> str:
     first_line = next((line.strip() for line in prompt.splitlines() if line.strip()), "评测工作簿")
     cleaned = re.sub(r"^[#*\-\s]+", "", first_line)
     return (cleaned[:36] + "…") if len(cleaned) > 36 else (cleaned or "评测工作簿")
+
+
+CONFIRM_GENERATE_RE = re.compile(
+    r"(确认生成|开始生成|直接生成|立即生成|按此生成|可以生成|确认.*生成|生成.*(样本|评测|工作簿|xlsx|表格))",
+    re.I,
+)
+REVISION_INTENT_RE = re.compile(r"(修改|调整|改一下|改成|换成|去掉|删掉|删除|增加|新增|补充|再加|先别|暂不|不要生成|别生成)")
+
+
+def _is_confirm_generate_reply(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) > 120:
+        return False
+    if REVISION_INTENT_RE.search(cleaned):
+        return False
+    return bool(CONFIRM_GENERATE_RE.search(cleaned))
 
 
 class EvalWorkbookService:
@@ -790,6 +774,7 @@ class EvalWorkbookService:
             "quick_options": run.get("quick_options", []),
             "multi_select": bool(run.get("multi_select", False)),
             "max_select": int(run.get("max_select") or 5),
+            "show_inline_build_btn": bool(run.get("show_inline_build_btn", False)),
             "spec_draft": run.get("spec_draft"),
             "source_project_id": run.get("source_project_id", ""),
             "project_context_meta": run.get("project_context_meta"),
@@ -922,15 +907,43 @@ class EvalWorkbookService:
         cleaned = str(text or "").strip()
         if not cleaned or len(cleaned) > 12000:
             raise EvalWorkbookError("回复内容不能为空且不超过 12000 字。")
-        snapshot = self._get_default_snapshot()
         with self.lock:
             run = self._read(run_id)
             if run["status"] == "running":
                 raise EvalWorkbookError("AI 正在思考上一轮问题，请稍候。", 409)
             if run.get("mode") != "chat":
                 raise EvalWorkbookError("当前任务不支持对话。", 400)
-            run["messages"].append({"role": "user", "content": cleaned, "at": _now()})
-            run.update(status="running", stage="interviewing", error="", quick_options=[], multi_select=False)
+            now = _now()
+            run["messages"].append({"role": "user", "content": cleaned, "at": now})
+            spec = run.get("spec_draft") or {}
+            if bool(spec.get("ready")) and _is_confirm_generate_reply(cleaned):
+                sample_count = int(spec.get("sample_count") or run.get("sample_count") or DEFAULT_SAMPLE_COUNT)
+                metric_count = len(spec.get("metrics") or [])
+                reply = (
+                    f"评测口径已确认，将按已确认的内容（共 {sample_count} 条样本"
+                    f"{f'、{metric_count} 个核心指标 + 1 个硬性否决项' if metric_count else ''}）生成评测样本与四表联动工作簿。"
+                    "请点击下方「确认生成」按钮开始生成。"
+                )
+                run["messages"].append({"role": "assistant", "content": reply, "at": _now()})
+                run.update(
+                    status="ready_to_build",
+                    stage="ready_to_build",
+                    error="",
+                    quick_options=[],
+                    multi_select=False,
+                    show_inline_build_btn=True,
+                )
+                self._save(run)
+                return run
+            snapshot = self._get_default_snapshot()
+            run.update(
+                status="running",
+                stage="interviewing",
+                error="",
+                quick_options=[],
+                multi_select=False,
+                show_inline_build_btn=False,
+            )
             self._save(run)
         threading.Thread(target=self._work_interview, args=(run_id, snapshot), daemon=True).start()
         return run
@@ -953,7 +966,15 @@ class EvalWorkbookService:
                 spec["sample_count"] = cnt
                 run["sample_count"] = cnt
             run["spec_draft"] = spec
-            run.update(status="running", stage="generating", error="", quick_options=[], multi_select=False, generation_progress=None)
+            run.update(
+                status="running",
+                stage="generating",
+                error="",
+                quick_options=[],
+                multi_select=False,
+                show_inline_build_btn=False,
+                generation_progress=None,
+            )
             self._save(run)
         threading.Thread(target=self._work_generate_and_build, args=(run_id, snapshot), daemon=True).start()
         return run
@@ -1188,11 +1209,47 @@ class EvalWorkbookService:
                     )
                     batch_cases = normalize_cases(generated.get("cases"), run["title"], start_index=b_start, id_width=id_width)
 
+                # Enforce strict per-batch upper bound so a single batch never overshoots its quota
+                batch_cases = batch_cases[:b_count]
                 for row in batch_cases:
                     seen_inputs.append(f"[{row['场景分类']}/{row['难度']}/{row['样本类型']}] {row['测试输入'][:80]}")
                 all_cases.extend(batch_cases)
 
-            # Re-index all merged cases cleanly so case_id is globally unique & contiguous
+            # If any batch under-generated, top up missing cases in follow-up rounds (up to 3 rounds)
+            topup_round = 0
+            while len(all_cases) < sample_count and topup_round < 3:
+                topup_round += 1
+                missing = sample_count - len(all_cases)
+                take = min(GENERATION_BATCH_SIZE, missing)
+                start_idx = len(all_cases) + 1
+                start_cid = f"CASE-{start_idx:0{id_width}d}"
+                end_cid = f"CASE-{start_idx + take - 1:0{id_width}d}"
+                self._update_generation_progress(run_id, len(batches), len(batches), len(all_cases), sample_count)
+                recent_samples = "\n".join(f"- {s}" for s in seen_inputs[-40:])
+                topup_slices = plan_generation_batches(spec.get("coverage_matrix"), take, take)[0]["slices"]
+                user_prompt = (
+                    f"评测对象：{run['title']}\n"
+                    f"总样本目标：{sample_count} 条，当前已生成 {len(all_cases)} 条，还差 {missing} 条。"
+                    f"请补充生成 {take} 条新样本（编号 {start_cid} 至 {end_cid}）。\n\n"
+                    f"已锁定的指标与否决线配置（JSON）：\n{json.dumps(config, ensure_ascii=False, indent=2)}\n\n"
+                    f"本次补齐配额（合计 {take} 条）：\n{json.dumps(topup_slices, ensure_ascii=False, indent=2)}\n\n"
+                    f"近期已生成样本摘要（请避免语义重复）：\n{recent_samples}\n\n"
+                    f"请只输出包含 cases 数组的 JSON 对象，严格返回 {take} 条。"
+                )
+                generated = _request_json(
+                    client,
+                    snapshot["model"],
+                    batch_system,
+                    [{"role": "user", "content": user_prompt}],
+                    max_tokens=16000,
+                )
+                extra_cases = normalize_cases(generated.get("cases"), run["title"], start_index=start_idx, id_width=id_width)[:take]
+                for row in extra_cases:
+                    seen_inputs.append(f"[{row['场景分类']}/{row['难度']}/{row['样本类型']}] {row['测试输入'][:80]}")
+                all_cases.extend(extra_cases)
+
+            # Strict final trim and contiguous re-indexing
+            all_cases = all_cases[:sample_count]
             final_cases: list[dict[str, str]] = []
             for idx, row in enumerate(all_cases, start=1):
                 entry = dict(row)
@@ -1227,46 +1284,14 @@ class EvalWorkbookService:
 
     def _run_builder(self, run_id: str) -> None:
         run_dir = self._run_dir(run_id)
-        scripts_dir = self.skill_dir / "scripts"
-        script_path = scripts_dir / "build_eval_workbook.mjs"
-        if not script_path.is_file():
-            raise EvalWorkbookError("缺少 skills/eval-workbook/scripts/build_eval_workbook.mjs。", 500)
-
-        node_bin = _ensure_node_runtime(scripts_dir)
         csv_path = run_dir / "cases.csv"
         xlsx_path = run_dir / "eval-workbook.xlsx"
         cfg_path = run_dir / "config.json"
 
-        cmd = [node_bin, str(script_path), str(csv_path), str(xlsx_path)]
-        if cfg_path.is_file():
-            cmd.append(str(cfg_path))
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            tail = detail[-1] if detail else "构建脚本执行失败"
-            raise EvalWorkbookError(f"工作簿构建失败：{tail}", 500)
-
-        summary_table = None
-        formula_errors = 0
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if record.get("kind") == "table" and record.get("sheet") == "评分汇总":
-                summary_table = record.get("values")
-            elif record.get("kind") == "match":
-                formula_errors += 1
-
-        previews: list[dict[str, str]] = []
-        for sheet in PREVIEW_SHEETS:
-            filename = _safe_sheet_filename(sheet)
-            if (run_dir / filename).is_file():
-                previews.append({"sheet": sheet, "file": filename})
+        try:
+            result = build_eval_workbook(csv_path, xlsx_path, cfg_path if cfg_path.is_file() else None)
+        except ValueError as exc:
+            raise EvalWorkbookError(f"工作簿构建失败：{exc}", 400) from exc
 
         with self.lock:
             run = self._read(run_id)
@@ -1274,9 +1299,9 @@ class EvalWorkbookService:
                 status="complete",
                 stage="complete",
                 error="",
-                summary_table=summary_table,
-                formula_errors=formula_errors,
-                previews=previews,
+                summary_table=result["summary_table"],
+                formula_errors=result["formula_errors"],
+                previews=result["previews"],
             )
             self._save(run)
 
@@ -1289,8 +1314,6 @@ class EvalWorkbookService:
             message = "模型拒绝了当前请求，请检查模型配置后重试。"
         elif isinstance(exc, APIStatusError):
             message = "模型服务暂时不可用，请检查连接、权限或额度后重试。"
-        elif isinstance(exc, subprocess.TimeoutExpired):
-            message = "工作簿构建超时，请重试。"
         else:
             message = f"处理失败：{type(exc).__name__}"
             print(f"[eval-workbook] {run_id} {type(exc).__name__}: {exc}")

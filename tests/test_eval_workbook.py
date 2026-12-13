@@ -386,3 +386,172 @@ def test_batched_generation_over_50_merges_all_before_complete(tmp_path: Path):
     assert final["formula_errors"] == 0
     assert len(final["previews"]) == 4
     assert len(fake_client.messages._payloads) == 0
+
+
+def test_confirm_generate_in_chat_when_ready_shows_inline_button(tmp_path: Path):
+    skill_dir = Path(__file__).resolve().parents[1] / "skills" / "eval-workbook"
+    turn1 = {
+        "reply": "已整理好 100 条覆盖矩阵，请确认是否开始生成。",
+        "quick_options": [],
+        "multi_select": False,
+        "spec_draft": {
+            "title": "PRD 需求拆解 Prompt 评测",
+            "goal": "评测 PRD 需求拆解输出符合度",
+            "eval_mode": "single",
+            "sample_count": 100,
+            "metrics": [
+                {
+                    "id": "M1",
+                    "name": "五要素完整度",
+                    "kind": "binary",
+                    "weight": 1.0,
+                    "definition": "五要素齐全",
+                    "method": "二值：1/0",
+                    "anchors": "1=齐全；0=缺失",
+                    "positive_examples": ["正例1", "正例2"],
+                    "negative_examples": ["反例1", "反例2"],
+                    "disagreement": "无",
+                    "hard_line": "缺失核心要素不通过",
+                }
+            ],
+            "veto": {
+                "name": "事实一致性",
+                "definition": "不得虚构接口",
+                "method": "二值：通过/不通过",
+                "positive_examples": ["正例1", "正例2"],
+                "negative_examples": ["反例1", "反例2"],
+                "disagreement": "无",
+                "hard_line": "虚构即否决",
+            },
+            "coverage_matrix": [
+                {"scene": "基础信息", "difficulty": "简单", "sample_type": "正向样本", "count": 50},
+                {"scene": "边界异常", "difficulty": "困难", "sample_type": "对抗样本", "count": 50},
+            ],
+            "ready": True,
+        },
+    }
+    fake_client = _FakeClient([turn1])
+    service = EvalWorkbookService(
+        tmp_path / "evals",
+        skill_dir,
+        lambda: {"api_key": "k", "base_url": "", "model": "fake-model"},
+        lambda _snap: fake_client,
+    )
+
+    run = service.create({"mode": "chat", "prompt": "评测 PRD 需求拆解 Prompt"})
+    after_t1 = _wait_idle(service, run["id"])
+    assert after_t1["status"] == "ready_to_build"
+    assert after_t1["show_inline_build_btn"] is False
+
+    # User explicitly confirms generation in chat — should NOT invoke model again
+    confirmed = service.public_run(
+        service.add_message(run["id"], "确认覆盖矩阵及全部口径，生成100条评测样本和评测工作簿。")
+    )
+    assert confirmed["status"] == "ready_to_build"
+    assert confirmed["show_inline_build_btn"] is True
+    last_reply = confirmed["messages"][-1]["content"]
+    assert "评测口径已确认" in last_reply
+    assert "确认生成" in last_reply
+    assert "环境" not in last_reply
+    assert "无法" not in last_reply
+
+
+def test_strict_count_alignment_trims_overshoot_and_topups_undershoot(tmp_path: Path):
+    skill_dir = Path(__file__).resolve().parents[1] / "skills" / "eval-workbook"
+    spec = {
+        "title": "严格条数对齐测试",
+        "goal": "验证多退少补严格等于 100 条",
+        "eval_mode": "single",
+        "sample_count": 100,
+        "metrics": [
+            {
+                "id": "M1",
+                "name": "任务达成",
+                "kind": "binary",
+                "weight": 1.0,
+                "definition": "达成目标",
+                "method": "二值：1/0",
+                "anchors": "1=达成；0=未达成",
+                "positive_examples": ["正例1", "正例2"],
+                "negative_examples": ["反例1", "反例2"],
+                "disagreement": "无",
+                "hard_line": "未达成复核",
+            }
+        ],
+        "veto": {
+            "name": "合规底线",
+            "definition": "不违规",
+            "method": "二值：通过/不通过",
+            "positive_examples": ["正例1", "正例2"],
+            "negative_examples": ["反例1", "反例2"],
+            "disagreement": "无",
+            "hard_line": "违规即否决",
+        },
+        "coverage_matrix": [
+            {"scene": "常规", "difficulty": "简单", "sample_type": "正向样本", "count": 50},
+            {"scene": "对抗", "difficulty": "困难", "sample_type": "对抗样本", "count": 50},
+        ],
+        "ready": True,
+    }
+
+    def make_rows(prefix: str, count: int) -> list[dict]:
+        return [
+            {
+                "case_id": f"{prefix}-{i:03d}",
+                "评测对象": "严格条数对齐测试",
+                "场景分类": "常规",
+                "测试输入": f"{prefix} 输入 #{i}",
+                "难度": "简单",
+                "样本类型": "正向样本",
+                "预期表现": "准确达成",
+                "硬性约束": "不得违规",
+                "重点观察项": "达成率",
+                "数据来源（AI合成）": "AI合成",
+            }
+            for i in range(1, count + 1)
+        ]
+
+    # Case A: overshoot (55 + 53 = 108 -> must be strictly trimmed to 100)
+    turn1 = {"reply": "已就绪", "quick_options": [], "multi_select": False, "spec_draft": spec}
+    client_over = _FakeClient([
+        turn1,
+        {"config": spec, "cases": make_rows("B1", 55)},
+        {"cases": make_rows("B2", 53)},
+    ])
+    svc_over = EvalWorkbookService(
+        tmp_path / "evals_over",
+        skill_dir,
+        lambda: {"api_key": "k", "base_url": "", "model": "fake-model"},
+        lambda _s: client_over,
+    )
+    r1 = svc_over.create({"mode": "chat", "prompt": "生成100条"})
+    _wait_idle(svc_over, r1["id"])
+    svc_over.start_build(r1["id"], {"sample_count": 100})
+    final_over = _wait_idle(svc_over, r1["id"])
+    assert final_over["status"] == "complete", final_over.get("error")
+    assert final_over["case_count"] == 100
+    assert len(final_over["cases"]) == 100
+    assert final_over["cases"][-1]["case_id"] == "CASE-100"
+
+    # Case B: undershoot (46 + 48 = 94 -> triggers top-up of 6 -> strictly 100)
+    client_under = _FakeClient([
+        turn1,
+        {"config": spec, "cases": make_rows("U1", 46)},
+        {"cases": make_rows("U2", 48)},
+        {"cases": make_rows("TOPUP", 8)},  # even if topup overshoots by 2, must trim to exact 100
+    ])
+    svc_under = EvalWorkbookService(
+        tmp_path / "evals_under",
+        skill_dir,
+        lambda: {"api_key": "k", "base_url": "", "model": "fake-model"},
+        lambda _s: client_under,
+    )
+    r2 = svc_under.create({"mode": "chat", "prompt": "生成100条"})
+    _wait_idle(svc_under, r2["id"])
+    svc_under.start_build(r2["id"], {"sample_count": 100})
+    final_under = _wait_idle(svc_under, r2["id"])
+    assert final_under["status"] == "complete", final_under.get("error")
+    assert final_under["case_count"] == 100
+    assert len(final_under["cases"]) == 100
+    assert final_under["cases"][-1]["case_id"] == "CASE-100"
+    assert len(client_under.messages._payloads) == 0

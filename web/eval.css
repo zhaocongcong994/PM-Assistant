@@ -42,9 +42,11 @@
 .eval-chat-card{display:flex;flex-direction:column;gap:14px}
 .eval-messages{display:flex;flex-direction:column;gap:12px;max-height:520px;overflow-y:auto;padding-right:4px}
 .eval-msg{padding:12px 14px;border-radius:11px;font-size:13.5px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
-.eval-msg-user{align-self:flex-start;max-width:50%;background:var(--green-pale);color:var(--ink);border:1px solid #cce0d2}
-.eval-msg-assistant{align-self:flex-end;max-width:50%;background:#f8faf7;color:var(--ink);border:1px solid var(--line)}
+.eval-msg-user{align-self:flex-end;max-width:50%;background:var(--green-pale);color:var(--ink);border:1px solid #cce0d2}
+.eval-msg-assistant{align-self:flex-start;max-width:50%;background:#f8faf7;color:var(--ink);border:1px solid var(--line)}
 .eval-msg-role{display:block;font-size:11px;font-weight:700;color:#596256;margin-bottom:4px}
+.eval-inline-build-wrap{align-self:flex-start;margin-top:2px}
+.eval-inline-build-wrap .send-button{padding:0 20px}
 .eval-options-wrap{display:grid;gap:8px;padding-top:6px;border-top:1px dashed #dfe6dd}
 .eval-options-hint{font-size:12px;color:#60695e;margin:0}
 .eval-options-grid{display:grid;gap:7px}

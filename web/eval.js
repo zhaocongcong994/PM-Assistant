@@ -420,6 +420,9 @@
           <div id="evalMessages" class="eval-messages">
             ${messages.map(m => `<div class="eval-msg eval-msg-${m.role === 'user' ? 'user' : 'assistant'}"><span class="eval-msg-role">${m.role === 'user' ? '你' : '评测助手'}</span>${escapeHtml(m.content)}</div>`).join('')}
             ${isRunning ? `<div class="eval-msg eval-msg-assistant"><span class="spinner" aria-hidden="true"></span> ${escapeHtml(stageText.interviewing)}</div>` : ''}
+            ${(!isRunning && run.spec_draft?.ready && run.show_inline_build_btn) ? `<div class="eval-inline-build-wrap">
+              <button id="evalInlineBuildBtn" type="button" class="send-button">确认生成</button>
+            </div>` : ''}
           </div>
           ${(!isRunning && options.length) ? `<div class="eval-options-wrap">
             <p class="eval-options-hint">${multi ? `可多选 1–${maxSelect} 项（已选 ${selectedMulti.size}/${maxSelect}），或在下方自由输入：` : '点击以下选项快速回复，或在下方自由输入：'}</p>
@@ -617,6 +620,11 @@
     const confirmBtn = $('evalConfirmBuildBtn');
     if (confirmBtn) {
       confirmBtn.addEventListener('click', confirmAndBuild);
+    }
+
+    const inlineBuildBtn = $('evalInlineBuildBtn');
+    if (inlineBuildBtn) {
+      inlineBuildBtn.addEventListener('click', confirmAndBuild);
     }
 
     const replyForm = $('evalReplyForm');
