@@ -17,6 +17,8 @@ JUDGMENT_CHOICES = {"a_better", "both_good", "both_bad", "b_better"}
 MAX_EVALUATION_HISTORY = 100
 MAX_CUSTOM_PROMPT_CHARS = 4000
 MAX_OUTPUT_CHARS = 2500
+EVAL_MAX_TOKENS = 8192
+EVAL_TIMEOUT_SECONDS = 120.0
 
 SYSTEM_PROMPT = "你是专业、克制、严格遵守用户要求的中文生成助手。请直接输出最终结果，不附多余寒暄。"
 
@@ -31,11 +33,17 @@ def _redact_error(message: str) -> str:
 def _extract_text(response: Any) -> str:
     blocks = getattr(response, "content", None) or []
     parts: list[str] = []
+    has_thinking = False
     for block in blocks:
-        if getattr(block, "type", None) == "text" and isinstance(getattr(block, "text", None), str):
+        block_type = getattr(block, "type", None)
+        if block_type == "text" and isinstance(getattr(block, "text", None), str):
             parts.append(block.text)
+        elif block_type == "thinking":
+            has_thinking = True
     text = "".join(parts).strip()
     if not text:
+        if getattr(response, "stop_reason", None) == "max_tokens" and has_thinking:
+            raise RuntimeError("模型在深度思考阶段耗尽了输出上限，未生成正文（stop_reason=max_tokens）")
         raise RuntimeError("模型未返回有效文本")
     return text[:MAX_OUTPUT_CHARS]
 
@@ -121,10 +129,10 @@ class ModelEvaluationService:
             client = self._client_factory(snapshot)
             response = client.messages.create(
                 model=snapshot["model"],
-                max_tokens=1500,
+                max_tokens=EVAL_MAX_TOKENS,
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": prompt_text}],
-                timeout=60.0,
+                timeout=EVAL_TIMEOUT_SECONDS,
             )
             content = _extract_text(response)
             duration_ms = int((time.monotonic() - started) * 1000)
