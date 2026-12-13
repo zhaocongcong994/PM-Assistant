@@ -27,6 +27,7 @@ from teardown_upload import MAX_LEGACY_REQUEST_BYTES, TeardownError, parse_uploa
 from model_compare_catalog import ModelCatalogService
 from model_compare_recommend import RecommendationService
 from model_compare_eval import EvaluationError, ModelEvaluationService
+from eval_workbook import EvalWorkbookError, EvalWorkbookService, RUN_ID_PATTERN as EVAL_RUN_ID_PATTERN
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -365,6 +366,14 @@ def _resolve_model(selection: object, data: dict | None = None) -> dict:
     return snapshot
 
 
+def _resolve_default_model(data: dict | None = None) -> dict:
+    models_data = data or _read_models()
+    for provider in models_data.get("providers", []):
+        if provider.get("api_key") and provider.get("models"):
+            return _resolve_model({"provider_id": provider["id"], "model": provider["models"][0]}, models_data)
+    raise ValueError("请先在左下角「模型设置」中配置至少一个可用的模型。")
+
+
 def _client(snapshot: dict | None = None) -> Anthropic:
     if snapshot is None:
         raise ValueError("请先选择模型。")
@@ -372,6 +381,91 @@ def _client(snapshot: dict | None = None) -> Anthropic:
     if snapshot["base_url"]:
         kwargs["base_url"] = snapshot["base_url"]
     return Anthropic(**kwargs)
+
+
+_EVAL_TEXT_EXTS = {
+    ".md", ".txt", ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+    ".html", ".css", ".json", ".yaml", ".yml", ".toml", ".sql", ".sh", ".env.example",
+}
+_EVAL_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "screenshots"}
+
+
+def _load_eval_project_context(session_id: str) -> dict | None:
+    if not session_id:
+        return None
+    with _lock:
+        project = _find_session(_read_state(), session_id)
+    if not project:
+        return None
+
+    sections: list[str] = [f"# 关联项目：{project.get('title') or '未命名项目'}"]
+    doc_phases: list[str] = []
+
+    if project.get("brief"):
+        sections.append(f"## 需求背景 / PRD 摘要\n{str(project['brief'])[:6000]}")
+        doc_phases.append("需求背景")
+
+    facts = (project.get("discovery") or {}).get("facts") or {}
+    if isinstance(facts, dict) and facts:
+        fact_lines = [f"- {k}：{v}" for k, v in facts.items() if str(v).strip()]
+        if fact_lines:
+            sections.append("## 需求访谈硬事实\n" + "\n".join(fact_lines))
+
+    phase_results = project.get("phase_results") or {}
+    phase_order = [
+        ("brief", "需求文档"),
+        ("components", "组件选型"),
+        ("architecture", "架构方案"),
+        ("development", "开发任务"),
+        ("ui_design", "页面设计"),
+        ("frontend", "前端开发"),
+        ("backend", "后端开发"),
+        ("verification", "联调验收"),
+    ]
+    for key, label in phase_order:
+        val = phase_results.get(key)
+        text = val.get("text", "") if isinstance(val, dict) else (val if isinstance(val, str) else "")
+        text = str(text or "").strip()
+        if text:
+            sections.append(f"## {label}\n{text[:4500]}")
+            doc_phases.append(label)
+
+    code_files: list[str] = []
+    gen_dir = OUTPUT_DIR / session_id
+    total_file_chars = 0
+    max_file_chars = 18000
+    if gen_dir.is_dir():
+        for path in sorted(gen_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(gen_dir).parts
+            if any(part in _EVAL_SKIP_DIRS for part in rel_parts):
+                continue
+            if path.suffix.lower() not in _EVAL_TEXT_EXTS:
+                continue
+            rel = str(path.relative_to(gen_dir))
+            code_files.append(rel)
+            if total_file_chars >= max_file_chars:
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if not content:
+                continue
+            chunk = content[: min(3000, max_file_chars - total_file_chars)]
+            sections.append(f"### 项目文件：{rel}\n```\n{chunk}\n```")
+            total_file_chars += len(chunk)
+
+    full_text = "\n\n".join(sections)[:36000]
+    return {
+        "session_id": session_id,
+        "title": project.get("title") or "未命名项目",
+        "phases": list(dict.fromkeys(doc_phases)),
+        "file_count": len(code_files),
+        "files": code_files[:30],
+        "context_text": full_text,
+    }
 
 
 teardowns = TeardownService(
@@ -389,6 +483,10 @@ mc_evaluations = ModelEvaluationService(
     _resolve_model,
     _client,
     _read_models,
+)
+eval_workbooks = EvalWorkbookService(
+    STATE_DIR / "evals", ROOT / "skills" / "eval-workbook", _resolve_default_model, _client,
+    project_context_loader=_load_eval_project_context,
 )
 
 
@@ -859,6 +957,22 @@ class Handler(BaseHTTPRequestHandler):
         with candidate.open("rb") as entry:
             return self._send_teardown_file(entry, candidate.stat().st_size, mime, name, embed=candidate.suffix == ".html")
 
+    def _get_eval(self, path: str) -> None:
+        if path == "/api/evals/runs":
+            return self._json(200, {"runs": eval_workbooks.summaries()})
+        match = re.fullmatch(rf"/api/evals/runs/({EVAL_RUN_ID_PATTERN})(?:/(download\.xlsx|cases\.csv|config\.json|previews/[^/]+))?", path)
+        if not match:
+            return self._json(404, {"error": "评测工作簿接口不存在。"})
+        run_id, resource = match.groups()
+        if resource is None:
+            return self._json(200, {"run": eval_workbooks.public_run(eval_workbooks.read(run_id))})
+        if resource.startswith("previews/"):
+            data, mime = eval_workbooks.preview_image(run_id, resource.split("/", 1)[1])
+            return self._send_teardown_file(io.BytesIO(data), len(data), mime)
+        file_path, mime, name = eval_workbooks.artifact_path(run_id, resource)
+        with file_path.open("rb") as entry:
+            return self._send_teardown_file(entry, file_path.stat().st_size, mime, name)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/" or parsed.path == "/index.html":
@@ -872,6 +986,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(exc.status, {"error": str(exc)})
         if parsed.path.startswith("/api/model-compare/"):
             return self._get_model_compare(parsed)
+        if parsed.path.startswith("/api/evals/"):
+            try:
+                return self._get_eval(unquote(parsed.path))
+            except EvalWorkbookError as exc:
+                return self._json(exc.status, {"error": str(exc)})
         match = re.fullmatch(r"/api/sessions/([a-f0-9-]+)/teardown/(.+)", unquote(parsed.path))
         if match:
             return self._get_project_teardown_file(*match.groups())
@@ -1012,6 +1131,25 @@ class Handler(BaseHTTPRequestHandler):
             if teardown_import:
                 status, project = _create_teardown_project(teardown_import.group(1), self._body().get("request_id"))
                 return self._json(status, {"session": project})
+            if self.path == "/api/evals/runs":
+                run = eval_workbooks.create(self._body(MAX_LEGACY_REQUEST_BYTES))
+                return self._json(202, {"run": eval_workbooks.public_run(run)})
+            eval_msg = re.fullmatch(rf"/api/evals/runs/({EVAL_RUN_ID_PATTERN})/message", self.path)
+            if eval_msg:
+                run = eval_workbooks.add_message(eval_msg.group(1), self._body().get("text", ""))
+                return self._json(202, {"run": eval_workbooks.public_run(run)})
+            eval_build = re.fullmatch(rf"/api/evals/runs/({EVAL_RUN_ID_PATTERN})/build", self.path)
+            if eval_build:
+                run = eval_workbooks.start_build(eval_build.group(1), self._body())
+                return self._json(202, {"run": eval_workbooks.public_run(run)})
+            eval_cases = re.fullmatch(rf"/api/evals/runs/({EVAL_RUN_ID_PATTERN})/cases", self.path)
+            if eval_cases:
+                run = eval_workbooks.update_cases(eval_cases.group(1), self._body(12_000_000).get("cases"))
+                return self._json(202, {"run": eval_workbooks.public_run(run)})
+            eval_retry = re.fullmatch(rf"/api/evals/runs/({EVAL_RUN_ID_PATTERN})/retry", self.path)
+            if eval_retry:
+                run = eval_workbooks.retry(eval_retry.group(1))
+                return self._json(202, {"run": eval_workbooks.public_run(run)})
             body = self._body()
             if self.path.startswith("/api/model-compare/"):
                 return self._post_model_compare(body)
@@ -1480,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"session": session})
         except EvaluationError as exc:
             return self._json(exc.status, {"error": str(exc), "code": exc.code})
-        except TeardownError as exc:
+        except (TeardownError, EvalWorkbookError) as exc:
             return self._json(exc.status, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:
             return self._json(400, {"error": str(exc)})
@@ -1492,6 +1630,7 @@ if __name__ == "__main__":
         raise RuntimeError("本地工作台必须绑定到 127.0.0.1。")
     _recover_interrupted_sessions()
     teardowns.recover()
+    eval_workbooks.recover()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"Nexus 工作台已启动：http://{HOST}:{PORT}")
     server.serve_forever()
