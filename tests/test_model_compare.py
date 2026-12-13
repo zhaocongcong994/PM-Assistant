@@ -351,3 +351,31 @@ def test_http_routes_end_to_end(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_thinking_model_extraction_and_token_budget():
+    from model_compare_eval import EVAL_MAX_TOKENS, EVAL_TIMEOUT_SECONDS, _extract_text
+
+    assert EVAL_MAX_TOKENS >= 8192
+    assert EVAL_TIMEOUT_SECONDS >= 120.0
+
+    # Thinking + text blocks should return only the text block
+    resp_ok = SimpleNamespace(
+        stop_reason="end_turn",
+        content=[
+            SimpleNamespace(type="thinking", thinking="internal reasoning..."),
+            SimpleNamespace(type="text", text="最终中文回复内容"),
+        ],
+    )
+    assert _extract_text(resp_ok) == "最终中文回复内容"
+
+    # Thinking-only truncated by max_tokens should surface a clear diagnostic
+    resp_truncated = SimpleNamespace(
+        stop_reason="max_tokens",
+        content=[
+            SimpleNamespace(type="thinking", thinking="long reasoning..."),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="stop_reason=max_tokens"):
+        _extract_text(resp_truncated)
+
